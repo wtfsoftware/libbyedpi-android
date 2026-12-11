@@ -12,7 +12,25 @@
 #include "main.h"
 
 extern int server_fd;
+extern int wake_fd; /* write end of the worker's wake pipe, -1 when absent */
 static _Atomic int g_proxy_running = 0;
+
+/*
+ * pb1 patch: end a worker that is blocked in epoll_wait. shutdown()/close()
+ * on the listening fd alone do not wake epoll_wait when the interest list
+ * is otherwise idle, leaving the worker (and g_proxy_running) alive forever;
+ * one byte on the wake pipe always produces an event that ends the loop.
+ */
+static void wake_worker(void) {
+    int fd = wake_fd;
+    if (fd >= 0) {
+        char b = 1;
+        ssize_t w;
+        do {
+            w = write(fd, &b, 1);
+        } while (w < 0 && errno == EINTR);
+    }
+}
 
 struct params default_params = {.await_int = 10,
                                 .ipv6 = 1,
@@ -95,6 +113,10 @@ JNIEXPORT jint JNICALL Java_io_github_oviron_libbyedpi_ByeDpi_nativeStop(
         __attribute__((unused)) JNIEnv *env, __attribute__((unused)) jclass clazz) {
     LOG(LOG_S, "send shutdown to proxy");
 
+    /* Wake the worker first: the pipe event ends its event loop even when
+     * the listening fd is gone or the epoll wait would never fire. */
+    wake_worker();
+
     if (!atomic_load(&g_proxy_running)) {
         LOG(LOG_S, "proxy is not running");
         return -1;
@@ -112,6 +134,8 @@ JNIEXPORT jint JNICALL Java_io_github_oviron_libbyedpi_ByeDpi_nativeStop(
 JNIEXPORT jint JNICALL Java_io_github_oviron_libbyedpi_ByeDpi_nativeForceClose(
         __attribute__((unused)) JNIEnv *env, __attribute__((unused)) jclass clazz) {
     LOG(LOG_S, "force-closing proxy server socket");
+
+    wake_worker();
 
     int fd = server_fd;
     if (fd < 0) {
